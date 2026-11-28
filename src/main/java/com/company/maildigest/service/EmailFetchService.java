@@ -1,313 +1,673 @@
 package com.company.maildigest.service;
 
-import io.github.cdimascio.dotenv.Dotenv;
+import com.company.maildigest.entity.EmailMessage;
+import com.company.maildigest.repository.EmailMessageRepository;
+import com.company.maildigest.repository.ProcessingCheckpointRepository;
+import com.company.maildigest.repository.UserRepository;
+import com.company.maildigest.util.EncryptionUtil;
 import jakarta.mail.*;
 import jakarta.mail.internet.InternetAddress;
+import jakarta.mail.search.*;
 import org.springframework.stereotype.Service;
 
-import java.util.Date;
-import java.util.Properties;
-import jakarta.mail.search.*;
-import java.util.Calendar;
-import java.util.Date;
 import java.time.Instant;
-import java.util.Arrays;
-import java.util.Comparator;
-import java.util.ArrayList;
-import java.util.List;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.util.*;
+
 @Service
 public class EmailFetchService {
 
     private static final String HOST = "mapi.cloudzimail.com";
     private static final int PORT = 993;
+
+    private static final String DIRECTION_INBOUND = "INBOUND";
+    private static final String DIRECTION_OUTBOUND = "OUTBOUND";
+
+    // Sent folder names to try (Zimbra may use any of these)
+    private static final String[] SENT_FOLDER_NAMES = {
+            "Sent", "Sent Messages", "&Sent", "Drafts/Sent"
+    };
+
     private final EmailClassificationService classificationService;
     private final DeploymentAggregationService aggregationService;
     private final EmailContentExtractor contentExtractor;
     private final ImportantEmailDetectionService importantService;
     private final EmailConversationService conversationService;
+    private final UserRepository userRepository;
+    private final EmailMessageRepository emailRepository;
+    private final ProcessingCheckpointRepository checkpointRepository;
 
     private record EmailRecord(
-        String sender,
-        String subject,
-        String category,
-        String importance,
-        String reason,
-        String content,
-        Date receivedDate
+            String sender,
+            String subject,
+            String category,
+            String importance,
+            String reason,
+            String content,
+            Date receivedDate
     ) {}
 
     public EmailFetchService(
-            EmailClassificationService classificationService, DeploymentAggregationService aggregationService,
-             EmailContentExtractor contentExtractor, ImportantEmailDetectionService importantService, EmailConversationService conversationService) {
+            EmailClassificationService classificationService,
+            DeploymentAggregationService aggregationService,
+            EmailContentExtractor contentExtractor,
+            ImportantEmailDetectionService importantService,
+            EmailConversationService conversationService,
+            UserRepository userRepository,
+            EmailMessageRepository emailRepository,
+            ProcessingCheckpointRepository checkpointRepository) {
+
         this.classificationService = classificationService;
         this.aggregationService = aggregationService;
         this.contentExtractor = contentExtractor;
         this.importantService = importantService;
         this.conversationService = conversationService;
+        this.userRepository = userRepository;
+        this.emailRepository = emailRepository;
+        this.checkpointRepository = checkpointRepository;
     }
 
-    public void fetchLatestEmails() throws Exception {
+    /**
+     * Fetches and saves emails for all active users.
+     * Used for CLI/manual runs.
+     */
+    public void fetchLatestEmails() {
+        try {
+            doFetch();
+        } catch (Exception e) {
+            System.err.println("[FATAL] Email fetch failed: " + e.getMessage());
+            e.printStackTrace();
+        }
+    }
 
-       Dotenv dotenv = Dotenv.configure()
-        .ignoreIfMissing()
-        .load();
+    /**
+     * Fetches and saves emails for a single user.
+     * Returns the number of emails processed.
+     * Used by the scheduled digest pipeline.
+     */
+    public int fetchAndSaveForUser(String userEmail, String password) {
+        try {
+            int totalSaved = 0;
 
-        String username = dotenv.get("MAIL_USERNAME");
-        String password = dotenv.get("MAIL_PASSWORD");
+            Properties properties = createImapProperties();
+            Session session = Session.getInstance(properties);
+            Store store = session.getStore("imaps");
 
-        if (username == null || password == null) {
-            throw new IllegalStateException("Email credentials missing");
+            try {
+                store.connect(HOST, PORT, userEmail, password);
+
+                // --- Read checkpoint for this user ---
+                LocalDateTime cutoff = getFetchCutoff(userEmail);
+                Date cutoffDate = Date.from(cutoff.atZone(ZoneId.systemDefault()).toInstant());
+
+                System.out.println("[DEBUG] " + userEmail + " — cutoff=" + cutoff +
+                        " | cutoffDate=" + cutoffDate);
+
+                // --- INBOX ---
+                Folder inboxFolder = store.getFolder("INBOX");
+                inboxFolder.open(Folder.READ_ONLY);
+                System.out.println("[DEBUG] " + userEmail + " — INBOX total messages: " +
+                        inboxFolder.getMessageCount());
+                List<Message> inboxMessages = fetchMessagesFromFolder(inboxFolder, cutoffDate);
+                System.out.println("[DEBUG] " + userEmail + " — INBOX after date filter: " +
+                        inboxMessages.size());
+                totalSaved += processMessagesForUser(inboxMessages, userEmail, DIRECTION_INBOUND);
+                inboxFolder.close(false);
+
+                // --- SENT ---
+                Folder sentFolder = findSentFolder(store);
+                if (sentFolder != null) {
+                    sentFolder.open(Folder.READ_ONLY);
+                    List<Message> sentMessages = fetchMessagesFromFolder(sentFolder, cutoffDate);
+                    System.out.println("[DEBUG] " + userEmail + " — SENT: " +
+                            sentMessages.size());
+                    totalSaved += processSentMessagesForUser(sentMessages, userEmail);
+                    sentFolder.close(false);
+                }
+
+                // --- Update checkpoint ---
+                updateCheckpoint(userEmail, cutoff, totalSaved);
+
+            } finally {
+                if (store.isConnected()) {
+                    store.close();
+                }
+            }
+
+            return totalSaved;
+
+        } catch (Exception e) {
+            System.err.println("[ERROR] Failed to fetch for " + userEmail + ": " + e.getMessage());
+            return 0;
+        }
+    }
+
+    /**
+     * Processes inbox messages for a user (no console output, just saves to DB).
+     * Returns count of emails saved.
+     */
+    private int processMessagesForUser(List<Message> messages, String userEmail, String direction) {
+        int saved = 0;
+        for (Message message : messages) {
+            try {
+                saved += saveSingleEmail(message, userEmail, direction);
+            } catch (Exception e) {
+                System.err.println("[WARN] Skipping email: " + e.getMessage());
+            }
+        }
+        return saved;
+    }
+
+    /**
+     * Processes sent messages for a user (no console output, just saves to DB).
+     * Returns count of emails saved.
+     */
+    private int processSentMessagesForUser(List<Message> messages, String userEmail) {
+        int saved = 0;
+        for (Message message : messages) {
+            try {
+                saved += saveSingleEmail(message, userEmail, DIRECTION_OUTBOUND);
+            } catch (Exception e) {
+                System.err.println("[WARN] Skipping sent email: " + e.getMessage());
+            }
+        }
+        return saved;
+    }
+
+    /**
+     * Saves a single email to DB if not already present.
+     * Returns 1 if saved, 0 if skipped.
+     */
+    private int saveSingleEmail(Message message, String userEmail, String direction)
+            throws Exception {
+
+        String messageId = extractMessageId(message);
+
+        if (emailRepository.existsByMessageIdAndUserEmail(messageId, userEmail)) {
+            return 0;
         }
 
-        Properties properties = new Properties();
+        String subject = message.getSubject() != null ? message.getSubject() : "(no subject)";
+        String sender = getSender(message);
+        String content = contentExtractor.extractContent(message);
+        Date receivedDate = getDateSafe(message);
 
-        properties.put("mail.store.protocol", "imaps");
-        properties.put("mail.imaps.host", HOST);
-        properties.put("mail.imaps.port", PORT);
-        properties.put("mail.imaps.ssl.enable", "true");
-        properties.put("mail.imaps.connectiontimeout", "10000");
-        properties.put("mail.imaps.timeout", "10000");
+        String category = "GENERAL";
+        String importance = "LOW";
+        if (direction.equals(DIRECTION_OUTBOUND)) {
+            category = "SENT_EMAIL";
+            importance = "LOW";
+        } else {
+            EmailClassificationService.EmailCategory cat =
+                    classificationService.classify(sender, subject);
+            category = cat.name();
+            if (!EmailClassificationService.EmailCategory.NEXUS_DEPLOYMENT.equals(cat)) {
+                importance = importantService.analyze(subject, content).importance().name();
+            }
+        }
 
+        LocalDateTime date = receivedDate != null
+                ? receivedDate.toInstant().atZone(ZoneId.systemDefault()).toLocalDateTime()
+                : LocalDateTime.now();
+
+        EmailMessage entity = new EmailMessage();
+        entity.setMessageId(messageId);
+        entity.setSubject(subject);
+        entity.setSender(sender);
+        entity.setBody(content);
+        entity.setCategory(category);
+        entity.setImportance(importance);
+        entity.setDirection(direction);
+        entity.setUserEmail(userEmail);
+        entity.setReceivedDate(date);
+        emailRepository.save(entity);
+
+        return 1;
+    }
+
+    private void doFetch() throws Exception {
+
+        // Encryption key is already set as system property by SmartMailDigestApplication
+        String encryptionKey = System.getProperty("ENCRYPTION_KEY");
+        if (encryptionKey == null || encryptionKey.isBlank()) {
+            throw new IllegalStateException(
+                    "ENCRYPTION_KEY is missing from .env. " +
+                    "Run: openssl rand -base64 32 and add it as ENCRYPTION_KEY=...");
+        }
+
+        List<com.company.maildigest.entity.User> users =
+                userRepository.findByIsActiveTrue();
+
+        if (users.isEmpty()) {
+            System.out.println("No active users found in database.");
+            System.out.println("Run: psql -U maildigest_user -d smart_mail_digest -f scripts/seed_users.sql");
+            return;
+        }
+
+        System.out.println("========================================");
+        System.out.println("Active users: " + users.size());
+        System.out.println("========================================\n");
+
+        for (com.company.maildigest.entity.User user : users) {
+            processUserMailbox(user, encryptionKey);
+        }
+
+        System.out.println("\n========================================");
+        System.out.println("All mailboxes processed.");
+        System.out.println("========================================\n");
+    }
+
+    private void processUserMailbox(
+            com.company.maildigest.entity.User user, String encryptionKey) {
+        try {
+            doProcessUserMailbox(user, encryptionKey);
+        } catch (Exception e) {
+            System.err.println("[ERROR] Failed to process mailbox " + user.getEmail() + ": " + e.getMessage());
+            e.printStackTrace();
+        }
+    }
+
+    private void doProcessUserMailbox(
+            com.company.maildigest.entity.User user, String encryptionKey) throws Exception {
+
+        String userEmail = user.getEmail();
+        String decryptedPassword = EncryptionUtil.decrypt(
+                user.getImapPasswordEncrypted(), encryptionKey);
+
+        // --- Read checkpoint: determine what to fetch ---
+        LocalDateTime cutoff = getFetchCutoff(userEmail);
+        Date cutoffDate = Date.from(cutoff.atZone(ZoneId.systemDefault()).toInstant());
+
+        System.out.println("\n" + "=".repeat(60));
+        System.out.println("Processing mailbox: " + userEmail);
+        System.out.println("Fetch cutoff: " + cutoff);
+        System.out.println("=".repeat(60));
+
+        Properties properties = createImapProperties();
         Session session = Session.getInstance(properties);
-
         Store store = session.getStore("imaps");
+
+        int totalSaved = 0;
 
         try {
             System.out.println("Connecting to Zimbra...");
+            store.connect(HOST, PORT, userEmail, decryptedPassword);
+            System.out.println("Connected successfully!\n");
 
-            store.connect(HOST, PORT, username, password);
+            // --- 1. Fetch INBOX (INBOUND) ---
+            // Keep folder OPEN while processing messages (headers need live connection)
+            Folder inboxFolder = store.getFolder("INBOX");
+            inboxFolder.open(Folder.READ_ONLY);
 
-            System.out.println("Connected successfully!");
+            List<Message> inboxMessages = fetchMessagesFromFolder(inboxFolder, cutoffDate);
+            System.out.println("--- INBOX: " + inboxMessages.size() + " new emails ---\n");
 
-            Folder inbox = store.getFolder("INBOX");
-
-            inbox.open(Folder.READ_ONLY);
-
-            // Exact rolling 24-hour window
-            Date cutoff = Date.from(
-                    Instant.now().minusSeconds(24 * 60 * 60)
-            );
-
-            // IMAP SINCE searches by calendar date.
-            // Search from yesterday to avoid missing emails
-            // near the 24-hour boundary.
-            Calendar calendar = Calendar.getInstance();
-            calendar.setTime(cutoff);
-            calendar.set(Calendar.HOUR_OF_DAY, 0);
-            calendar.set(Calendar.MINUTE, 0);
-            calendar.set(Calendar.SECOND, 0);
-            calendar.set(Calendar.MILLISECOND, 0);
-
-            calendar.add(Calendar.DAY_OF_MONTH, -1);
-
-            Date searchDate = calendar.getTime();
-
-            SearchTerm searchTerm = new ReceivedDateTerm(
-                    ComparisonTerm.GE,
-                    searchDate
-            );
-
-            Message[] candidates = inbox.search(searchTerm);
-
-            // Filter exact last 24 hours in Java
-            Message[] messages = Arrays.stream(candidates)
-                    .filter(message -> {
-                        try {
-                            Date receivedDate = message.getReceivedDate();
-
-                            return receivedDate != null
-                                    && !receivedDate.before(cutoff);
-                        } catch (MessagingException e) {
-                            return false;
-                        }
-                    })
-                    .sorted(Comparator.comparing(message -> {
-                        try {
-                            return message.getReceivedDate();
-                        } catch (MessagingException e) {
-                            return new Date(0);
-                        }
-                    }))
-                    .toArray(Message[]::new);
-
-            System.out.println("\n========== EMAIL SUMMARY ==========");
-            System.out.println("Period: Last 24 hours");
-            System.out.println("Total emails: " + messages.length);
-
-            System.out.println("\n========== EMAIL DETAILS ==========\n");
             List<DeploymentAggregationService.DeploymentNotification> deploymentNotifications = new ArrayList<>();
-            
             List<EmailRecord> highPriorityEmails = new ArrayList<>();
-
             List<EmailRecord> mediumPriorityEmails = new ArrayList<>();
-
             List<EmailRecord> lowPriorityEmails = new ArrayList<>();
             List<Message> regularMessages = new ArrayList<>();
 
-            for (Message message : messages) {
-
-                Address[] from = message.getFrom();
-
-                String sender = from != null && from.length > 0
-                        ? from[0].toString()
-                        : "Unknown";
-
-                String subject = message.getSubject();
-
-                EmailClassificationService.EmailCategory category =
-                        classificationService.classify(sender, subject);
-
-                if (category != EmailClassificationService.EmailCategory.NEXUS_DEPLOYMENT) {
-                    regularMessages.add(message);
+            for (Message message : inboxMessages) {
+                try {
+                    int saved = processSingleEmail(
+                            message, userEmail, DIRECTION_INBOUND,
+                            deploymentNotifications,
+                            highPriorityEmails, mediumPriorityEmails, lowPriorityEmails,
+                            regularMessages
+                    );
+                    totalSaved += saved;
+                } catch (Exception e) {
+                    System.err.println("[WARN] Skipping email due to error: " + e.getMessage());
                 }
-                if (category ==
-                        EmailClassificationService.EmailCategory.NEXUS_DEPLOYMENT) {
+            }
 
-                    EmailClassificationService.NexusDeployment deployment =
-                            classificationService.extractDeployment(subject);
+            inboxFolder.close(false);
 
-                    if (deployment != null) {
+            // --- 2. Fetch Sent folder (OUTBOUND) ---
+            Folder sentFolder = findSentFolder(store);
+            if (sentFolder != null) {
+                sentFolder.open(Folder.READ_ONLY);
 
-                        deploymentNotifications.add(
-                                new DeploymentAggregationService.DeploymentNotification(
-                                        deployment.serviceName(),
-                                        deployment.version(),
-                                        message.getReceivedDate()
-                                )
+                List<Message> sentMessages = fetchMessagesFromFolder(sentFolder, cutoffDate);
+                System.out.println("\n--- SENT: " + sentMessages.size() + " new emails ---\n");
+                for (Message message : sentMessages) {
+                    try {
+                        int saved = processSentEmail(
+                                message, userEmail,
+                                highPriorityEmails, mediumPriorityEmails, lowPriorityEmails
                         );
+                        totalSaved += saved;
+                    } catch (Exception e) {
+                        System.err.println("[WARN] Skipping sent email due to error: " + e.getMessage());
                     }
-
-                    continue;
                 }
 
-                // Handle regular emails
-                String emailContent = contentExtractor.extractContent(message);
+                sentFolder.close(false);
+            } else {
+                System.out.println("\n[INFO] Sent folder not found - skipping outbound emails.");
+            }
 
-                ImportantEmailDetectionService.EmailAnalysis analysis =
-                        importantService.analyze(subject, emailContent);
+            printDeploymentSummary(deploymentNotifications);
+            printPrioritySummary(highPriorityEmails, mediumPriorityEmails, lowPriorityEmails);
 
-                EmailRecord record = new EmailRecord(
-                        sender,
-                        subject,
-                        analysis.category(),
-                        analysis.importance().name(),
-                        analysis.reason(),
-                        emailContent,
-                        message.getReceivedDate()
-                );
-
-                switch (analysis.importance()) {
-
-                    case HIGH -> highPriorityEmails.add(record);
-
-                    case MEDIUM -> mediumPriorityEmails.add(record);
-
-                    case LOW -> lowPriorityEmails.add(record);
+            if (!regularMessages.isEmpty()) {
+                try {
+                    List<EmailConversationService.ConversationMessage> conversationMessages =
+                            conversationService.extractMessages(
+                                    regularMessages.toArray(new Message[0]));
+                    List<EmailConversationService.EmailConversation> conversations =
+                            conversationService.groupConversations(conversationMessages);
+                    System.out.println("\n========== EMAIL CONVERSATIONS ==========");
+                    for (EmailConversationService.EmailConversation conv : conversations) {
+                        System.out.println("----------------------------------");
+                        System.out.println("Subject: " + conv.subject());
+                        System.out.println("Messages: " + conv.messages().size());
+                        System.out.println("Conversation ID: " + conv.conversationId());
+                    }
+                } catch (Exception e) {
+                    System.out.println("\n[INFO] Conversation grouping skipped (folder closed): " + e.getClass().getSimpleName());
                 }
             }
 
-            List<DeploymentAggregationService.DeploymentSummary> summaries =
-            aggregationService.aggregate(deploymentNotifications);
+            // --- Update checkpoint after successful run ---
+            updateCheckpoint(userEmail, cutoff, totalSaved);
 
-            aggregationService.printSummary(summaries);
-
-            System.out.println("\n========== EMAIL ANALYSIS ==========");
-
-            System.out.println("Total Emails: " + messages.length);
-
-            System.out.println("Nexus Notifications: " + deploymentNotifications.size());
-
-            System.out.println("High Priority: " + highPriorityEmails.size());
-
-            System.out.println("Medium Priority: " + mediumPriorityEmails.size());
-
-            System.out.println("Low Priority: " + lowPriorityEmails.size());
-
-            System.out.println("\n========== HIGH PRIORITY EMAILS ==========");
-
-            for (EmailRecord email : highPriorityEmails) {
-
-                System.out.println("----------------------------------");
-                System.out.println("Subject: " + email.subject());
-                System.out.println("From: " + email.sender());
-                System.out.println("Category: " + email.category());
-                System.out.println("Reason: " + email.reason());
-            }
-
-            System.out.println("\n========== MEDIUM PRIORITY EMAILS ==========");
-
-            for (EmailRecord email : mediumPriorityEmails) {
-
-                System.out.println("----------------------------------");
-                System.out.println("Subject: " + email.subject());
-                System.out.println("From: " + email.sender());
-                System.out.println("Category: " + email.category());
-            }
-
-            System.out.println("\n========== LOW PRIORITY EMAILS ==========");
-
-            for (EmailRecord email : lowPriorityEmails) {
-
-                System.out.println("----------------------------------");
-                System.out.println("Subject: " + email.subject());
-                System.out.println("From: " + email.sender());
-                System.out.println("Category: " + email.category());
-            }   
-            List<EmailConversationService.ConversationMessage>
-            conversationMessages =
-            conversationService.extractMessages(regularMessages.toArray(new Message[0]));
-
-            List<EmailConversationService.EmailConversation>
-                    conversations =
-                    conversationService.groupConversations(conversationMessages);
-
-            System.out.println("\n========== EMAIL CONVERSATIONS ==========");
-
-            for (EmailConversationService.EmailConversation conversation
-                    : conversations) {
-
-                System.out.println("----------------------------------");
-                System.out.println("Subject: " + conversation.subject());
-                System.out.println("Messages: " + conversation.messages().size());
-                System.out.println("Conversation ID: "
-                        + conversation.conversationId());
-            }
-
-            inbox.close(false);
 
         } finally {
             if (store.isConnected()) {
                 store.close();
             }
         }
+    }
+    private int processSingleEmail(
+            Message message, String userEmail, String direction,
+            List<DeploymentAggregationService.DeploymentNotification> deploymentNotifications,
+            List<EmailRecord> highPriorityEmails,
+            List<EmailRecord> mediumPriorityEmails,
+            List<EmailRecord> lowPriorityEmails,
+            List<Message> regularMessages
+    ) throws Exception {
 
+        String sender = getSender(message);
+        String subject = message.getSubject();
+        Date receivedDate = message.getReceivedDate();
+        String emailContent = contentExtractor.extractContent(message);
+        String messageId = extractMessageId(message);
+
+        EmailClassificationService.EmailCategory category =
+                classificationService.classify(sender, subject);
+
+        if (category == EmailClassificationService.EmailCategory.NEXUS_DEPLOYMENT) {
+            EmailClassificationService.NexusDeployment deployment =
+                    classificationService.extractDeployment(subject);
+            if (deployment != null) {
+                deploymentNotifications.add(
+                        new DeploymentAggregationService.DeploymentNotification(
+                                deployment.serviceName(),
+                                deployment.version(),
+                                receivedDate
+                        ));
+            }
+            saveEmailToDb(messageId, subject, sender, receivedDate, emailContent,
+                    "NEXUS_DEPLOYMENT", "N/A", null, userEmail, direction);
+            return 1;
+        }
+
+        ImportantEmailDetectionService.EmailAnalysis analysis =
+                importantService.analyze(subject, emailContent);
+
+        EmailRecord record = new EmailRecord(
+                sender, subject, analysis.category(),
+                analysis.importance().name(), analysis.reason(),
+                emailContent, receivedDate
+        );
+
+        regularMessages.add(message);
+
+        saveEmailToDb(messageId, subject, sender, receivedDate, emailContent,
+                analysis.category(), analysis.importance().name(),
+                null, userEmail, direction);
+
+        switch (analysis.importance()) {
+            case HIGH -> highPriorityEmails.add(record);
+            case MEDIUM -> mediumPriorityEmails.add(record);
+            default -> lowPriorityEmails.add(record);
+        }
+        return 1;
     }
 
-    private String getText(Part part) throws Exception {
+    private int processSentEmail(
+            Message message, String userEmail,
+            List<EmailRecord> highPriorityEmails,
+            List<EmailRecord> mediumPriorityEmails,
+            List<EmailRecord> lowPriorityEmails
+    ) throws Exception {
 
-        if (part.isMimeType("text/plain")) {
-            Object content = part.getContent();
-            return content.toString();
+        String sender = getSender(message);
+        String subject = message.getSubject();
+        Date receivedDate = message.getReceivedDate();
+        String emailContent = contentExtractor.extractContent(message);
+        String messageId = extractMessageId(message);
+
+        saveEmailToDb(messageId, subject, sender, receivedDate, emailContent,
+                "SENT_EMAIL", "LOW", null, userEmail, DIRECTION_OUTBOUND);
+
+        System.out.println("[SENT] To: " + getRecipients(message) +
+                " | Subject: " + subject);
+
+        EmailRecord record = new EmailRecord(
+                sender, subject, "SENT_EMAIL",
+                "LOW", "Outbound email",
+                emailContent, receivedDate
+        );
+        lowPriorityEmails.add(record);
+        return 1;
+    }
+
+    private int saveEmailToDb(
+            String messageId, String subject, String sender,
+            Date receivedDate, String bodyParam, String category,
+            String importance, String conversationId,
+            String userEmail, String direction
+    ) {
+        if (emailRepository.existsByMessageIdAndUserEmail(messageId, userEmail)) {
+            System.out.println("[DB SKIP] Already stored for user: " + truncate(subject, 50));
+            return 0;
         }
 
-        if (part.isMimeType("text/html")) {
-            return "[HTML email content]";
+        EmailMessage entity = new EmailMessage();
+        entity.setMessageId(messageId);
+        entity.setSubject(subject);
+        entity.setSender(sender);
+        entity.setBody(bodyParam);
+        entity.setCategory(category);
+        entity.setImportance(importance);
+        entity.setConversationId(conversationId);
+        entity.setUserEmail(userEmail);
+        entity.setDirection(direction);
+
+        if (receivedDate != null) {
+            entity.setReceivedDate(
+                    ZonedDateTime.ofInstant(
+                            receivedDate.toInstant(), ZoneId.systemDefault()
+                    ).toLocalDateTime());
         }
 
-        if (part.isMimeType("multipart/*")) {
+        emailRepository.save(entity);
+        System.out.println("[DB SAVED] " + truncate(subject, 50) +
+                " | " + category + " | " + direction);
+        return 1;
+    }
 
-            Multipart multipart = (Multipart) part.getContent();
+    private Properties createImapProperties() {
+        Properties properties = new Properties();
+        properties.put("mail.store.protocol", "imaps");
+        properties.put("mail.imaps.host", HOST);
+        properties.put("mail.imaps.port", PORT);
+        properties.put("mail.imaps.ssl.enable", "true");
+        properties.put("mail.imaps.connectiontimeout", "10000");
+        properties.put("mail.imaps.timeout", "10000");
+        return properties;
+    }
 
-            for (int i = 0; i < multipart.getCount(); i++) {
+    private List<Message> fetchMessagesFromFolder(Folder folder, Date cutoff) throws Exception {
+        // cutoff is already calculated correctly by getFetchCutoff()
+        // Use it directly — no extra day subtraction or time truncation
+        SearchTerm searchTerm = new ReceivedDateTerm(
+                jakarta.mail.search.ComparisonTerm.GE, cutoff);
+        Message[] candidates = folder.search(searchTerm);
+        System.out.println("[DEBUG] folder=" + folder.getName() +
+                " | IMAP search(GE " + cutoff + ") returned: " + candidates.length);
+        List<Message> messages = new ArrayList<>();
+        for (Message msg : candidates) {
+            messages.add(msg);
+        }
+        messages.sort((a, b) -> {
+            Date dateA = getDateSafe(a);
+            Date dateB = getDateSafe(b);
+            if (dateA == null && dateB == null) return 0;
+            if (dateA == null) return 1;
+            if (dateB == null) return -1;
+            return dateB.compareTo(dateA);
+        });
+        return messages;
+    }
 
-                String result = getText(multipart.getBodyPart(i));
-
-                if (result != null && !result.isBlank()) {
-                    return result;
+    private Folder findSentFolder(Store store) throws Exception {
+        for (String name : SENT_FOLDER_NAMES) {
+            try {
+                Folder folder = store.getFolder(name);
+                if (folder.exists()) {
+                    System.out.println("[INFO] Found Sent folder: " + name);
+                    return folder;
                 }
+            } catch (Exception e) {}
+        }
+        Folder[] allFolders = store.getDefaultFolder().list("*");
+        for (Folder f : allFolders) {
+            if (f.getName().toLowerCase().contains("sent")) {
+                System.out.println("[INFO] Found Sent (auto): " + f.getName());
+                return f;
             }
         }
+        return null;
+    }
 
-        return "";
+    private String extractMessageId(Message message) throws jakarta.mail.MessagingException {
+        String[] headers = message.getHeader("Message-ID");
+        if (headers != null && headers.length > 0) {
+            return headers[0].trim();
+        }
+        // Fallback: try generating unique ID from subject + date + sender
+        String subject = message.getSubject() != null ? message.getSubject() : "";
+        String date = message.getSentDate() != null ? message.getSentDate().toString() : "";
+        String sender = getSender(message);
+        return "NO-HEADER-" + java.util.UUID.nameUUIDFromBytes(
+                (subject + date + sender).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private String getSender(Message message) throws jakarta.mail.MessagingException {
+        Address[] from = message.getFrom();
+        if (from != null && from.length > 0) return from[0].toString();
+        return "Unknown";
+    }
+
+    private String getRecipients(Message message) throws jakarta.mail.MessagingException {
+        StringBuilder sb = new StringBuilder();
+        Address[] all = message.getAllRecipients();
+        if (all != null) {
+            for (int i = 0; i < all.length; i++) {
+                if (i > 0) sb.append(", ");
+                sb.append(all[i].toString());
+            }
+        }
+        return sb.length() > 0 ? sb.toString() : "Unknown";
+    }
+
+    private Date getDateSafe(Message message) {
+        try { return message.getReceivedDate(); }
+        catch (jakarta.mail.MessagingException e) { return null; }
+    }
+
+    /**
+     * Determine the fetch cutoff for this user.
+     * - First run: 24 hours ago.
+     * - Subsequent runs: the lastProcessedAt timestamp from the checkpoint.
+     */
+    private LocalDateTime getFetchCutoff(String userEmail) {
+        return checkpointRepository.findByUserEmail(userEmail)
+                .map(checkpoint -> {
+                    System.out.println("[CHECKPOINT] Previous run: " + checkpoint.getLastRunAt() +
+                            " | Processed up to: " + checkpoint.getLastProcessedAt() +
+                            " | Emails: " + checkpoint.getEmailsProcessed());
+                    return checkpoint.getLastProcessedAt();
+                })
+                .orElseGet(() -> {
+                    LocalDateTime cutoff = LocalDateTime.now().minusHours(24);
+                    System.out.println("[CHECKPOINT] First run — fetching last 24h from: " + cutoff);
+                    return cutoff;
+                });
+    }
+
+    /**
+     * After a successful run, update the checkpoint so the next run
+     * only fetches emails newer than the current cutoff.
+     */
+    private void updateCheckpoint(String userEmail, LocalDateTime processedUpTo, int emailsNew) {
+        com.company.maildigest.entity.ProcessingCheckpoint checkpoint =
+                checkpointRepository.findByUserEmail(userEmail)
+                        .orElseGet(() -> {
+                            com.company.maildigest.entity.ProcessingCheckpoint cp =
+                                    new com.company.maildigest.entity.ProcessingCheckpoint();
+                            cp.setUserEmail(userEmail);
+                            return cp;
+                        });
+
+        checkpoint.setLastProcessedAt(LocalDateTime.now());
+        checkpoint.setLastRunAt(LocalDateTime.now());
+        checkpoint.setEmailsProcessed(emailsNew);
+
+        checkpointRepository.save(checkpoint);
+
+        System.out.println("\n[CHECKPOINT] Updated: " + userEmail +
+                " | processedUpTo=" + processedUpTo +
+                " | newEmails=" + emailsNew);
+    }
+
+    private void printDeploymentSummary(
+            List<DeploymentAggregationService.DeploymentNotification> deploymentNotifications) {
+        List<DeploymentAggregationService.DeploymentSummary> summaries =
+                aggregationService.aggregate(deploymentNotifications);
+        if (!summaries.isEmpty()) {
+            aggregationService.printSummary(summaries);
+        } else {
+            System.out.println("\nNo deployment notifications found.");
+        }
+    }
+
+    private void printPrioritySummary(
+            List<EmailRecord> high, List<EmailRecord> medium, List<EmailRecord> low) {
+        System.out.println("\n========== PRIORITY SUMMARY ==========");
+        System.out.println("High: " + high.size() + " | Medium: " + medium.size() + " | Low: " + low.size());
+        System.out.println("\n--- HIGH ---");
+        for (EmailRecord e : high) {
+            System.out.println("  " + e.subject() + " | " + e.sender() + " | " + e.reason());
+        }
+        System.out.println("\n--- MEDIUM ---");
+        for (EmailRecord e : medium) {
+            System.out.println("  " + e.subject() + " | " + e.sender());
+        }
+        System.out.println("\n--- LOW ---");
+        for (EmailRecord e : low) {
+            System.out.println("  " + e.subject() + " | " + e.sender() + " | " + e.category());
+        }
+    }
+
+    private String truncate(String text, int maxLen) {
+        if (text == null) return "(null)";
+        return text.length() > maxLen ? text.substring(0, maxLen) + "..." : text;
     }
 }

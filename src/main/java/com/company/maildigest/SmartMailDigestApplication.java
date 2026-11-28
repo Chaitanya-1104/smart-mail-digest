@@ -1,13 +1,15 @@
 package com.company.maildigest;
 
-import com.company.maildigest.service.EmailFetchService;
-import org.springframework.boot.CommandLineRunner;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
-import org.springframework.context.annotation.Bean;
+import org.springframework.boot.autoconfigure.security.servlet.SecurityAutoConfiguration;
+import org.springframework.scheduling.annotation.EnableScheduling;
 import io.github.cdimascio.dotenv.Dotenv;
 
-@SpringBootApplication
+@SpringBootApplication(exclude = {
+    SecurityAutoConfiguration.class
+})
+@EnableScheduling
 public class SmartMailDigestApplication {
 
     public static void main(String[] args) {
@@ -19,13 +21,6 @@ public class SmartMailDigestApplication {
                 System.setProperty(entry.getKey(), entry.getValue())
         );
 
-        SpringApplication.run(
-                SmartMailDigestApplication.class, args
-        );
-    }
-
-    @Bean
-    CommandLineRunner run(EmailFetchService emailFetchService) {
-        return args -> emailFetchService.fetchLatestEmails();
+        SpringApplication.run(SmartMailDigestApplication.class, args);
     }
 }

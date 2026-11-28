@@ -3,30 +3,45 @@ package com.company.maildigest.entity;
 import jakarta.persistence.*;
 import java.time.LocalDateTime;
 
-@Entity @Table( name = "email_messages", uniqueConstraints = { @UniqueConstraint( name = "uk_email_message_id", columnNames = "message_id" ) } ) 
+@Entity
+@Table(name = "email_messages", uniqueConstraints = {
+    @UniqueConstraint(name = "uk_email_message_id", columnNames = "message_id")
+})
 public class EmailMessage {
 
-@Id
-@GeneratedValue(strategy = GenerationType.IDENTITY)
-private Long id;
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
 
-@Column(name = "message_id", nullable = false, unique = true, length = 500)
-private String messageId;
+    @Column(name = "message_id", nullable = false, unique = true, length = 500)
+    private String messageId;
 
-private String subject;
+    private String subject;
 
-private String sender;
+    private String sender;
 
-private LocalDateTime receivedDate;
+    private LocalDateTime receivedDate;
 
-@Column(columnDefinition = "TEXT")
-private String body;
+    @Column(columnDefinition = "TEXT")
+    private String body;
 
-private String category;
+    private String category;
 
-private String importance;
+    private String importance;
 
-private String conversationId;
+    private String conversationId;
+
+    /**
+     * The email address of the user this email belongs to.
+     */
+    @Column(name = "user_email", nullable = false, length = 255)
+    private String userEmail;
+
+    /**
+     * INBOUND (received) or OUTBOUND (sent).
+     */
+    @Column(nullable = false, length = 20)
+    private String direction;
 
 public EmailMessage() {
 }
@@ -99,5 +114,20 @@ public void setConversationId(String conversationId) {
     this.conversationId = conversationId;
 }
 
+public String getUserEmail() {
+    return userEmail;
+}
+
+public void setUserEmail(String userEmail) {
+    this.userEmail = userEmail;
+}
+
+public String getDirection() {
+    return direction;
+}
+
+public void setDirection(String direction) {
+    this.direction = direction;
+}
 
 }
