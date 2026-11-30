@@ -29,6 +29,18 @@ public class User {
     @Column(name = "created_at", nullable = false, updatable = false)
     private LocalDateTime createdAt;
 
+    @Column(name = "oauth_provider", length = 50)
+    private String oauthProvider;
+
+    @Column(name = "oauth_email", length = 255)
+    private String oauthEmail;
+
+    @Column(name = "oauth_access_token_encrypted", length = 2000)
+    private String oauthAccessTokenEncrypted;
+
+    @Column(name = "oauth_refresh_token_encrypted", length = 2000)
+    private String oauthRefreshTokenEncrypted;
+
     public User() {
     }
 
@@ -73,6 +85,38 @@ public class User {
 
     public LocalDateTime getCreatedAt() {
         return createdAt;
+    }
+
+    public String getOauthProvider() {
+        return oauthProvider;
+    }
+
+    public void setOauthProvider(String oauthProvider) {
+        this.oauthProvider = oauthProvider;
+    }
+
+    public String getOauthEmail() {
+        return oauthEmail;
+    }
+
+    public void setOauthEmail(String oauthEmail) {
+        this.oauthEmail = oauthEmail;
+    }
+
+    public String getOauthAccessTokenEncrypted() {
+        return oauthAccessTokenEncrypted;
+    }
+
+    public void setOauthAccessTokenEncrypted(String oauthAccessTokenEncrypted) {
+        this.oauthAccessTokenEncrypted = oauthAccessTokenEncrypted;
+    }
+
+    public String getOauthRefreshTokenEncrypted() {
+        return oauthRefreshTokenEncrypted;
+    }
+
+    public void setOauthRefreshTokenEncrypted(String oauthRefreshTokenEncrypted) {
+        this.oauthRefreshTokenEncrypted = oauthRefreshTokenEncrypted;
     }
 
     public void setCreatedAt(LocalDateTime createdAt) {
