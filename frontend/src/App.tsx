@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState, type FormEvent } from 'react'
 
 type Email = {
   id: number
@@ -19,40 +19,115 @@ type Summary = {
   importantEmails: Array<{ subject: string; sender: string; importance: string }>
 }
 
+const EMAIL_PAGE_SIZE = 50
+
 function App() {
-  const [userEmail, setUserEmail] = useState('')
+  const [token, setToken] = useState(() => sessionStorage.getItem('smartmail-token') ?? '')
+  const [userEmail, setUserEmail] = useState(() => sessionStorage.getItem('smartmail-email') ?? '')
+  const [authMode, setAuthMode] = useState<'login' | 'register'>('login')
+  const [password, setPassword] = useState('')
+  const [imapPassword, setImapPassword] = useState('')
+  const [registrationKey, setRegistrationKey] = useState('')
+  const [authError, setAuthError] = useState('')
   const [summary, setSummary] = useState<Summary | null>(null)
   const [emails, setEmails] = useState<Email[]>([])
+  const [nextEmailPage, setNextEmailPage] = useState(1)
+  const [hasMoreEmails, setHasMoreEmails] = useState(false)
+  const [activeSearch, setActiveSearch] = useState('')
   const [aiSummary, setAiSummary] = useState('')
   const [search, setSearch] = useState('')
   const [loading, setLoading] = useState(false)
   const [message, setMessage] = useState('')
 
-  async function loadDashboard() {
+  const apiFetch = useCallback(async (
+    path: string,
+    options: RequestInit = {},
+    accessToken = token,
+  ) => {
+    const response = await fetch(path, {
+      ...options,
+      headers: {
+        ...options.headers,
+        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+      },
+    })
+    if (response.status === 401 && accessToken) {
+      sessionStorage.removeItem('smartmail-token')
+      sessionStorage.removeItem('smartmail-email')
+      setToken('')
+      setUserEmail('')
+    }
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({}))
+      throw new Error(payload.error ?? `Request failed (${response.status})`)
+    }
+    return response
+  }, [token])
+
+  async function authenticate(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setAuthError('')
+    try {
+      const endpoint = authMode === 'login' ? '/api/auth/login' : '/api/auth/register'
+      const body = authMode === 'login'
+        ? { email: userEmail, password }
+        : { email: userEmail, password, imapPassword, registrationKey }
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      const payload = await response.json()
+      if (!response.ok) throw new Error(payload.error ?? 'Authentication failed')
+      sessionStorage.setItem('smartmail-token', payload.token)
+      sessionStorage.setItem('smartmail-email', payload.email)
+      setToken(payload.token)
+      setUserEmail(payload.email)
+      setPassword('')
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : 'Authentication failed')
+    }
+  }
+
+  function signOut() {
+    sessionStorage.removeItem('smartmail-token')
+    sessionStorage.removeItem('smartmail-email')
+    setToken('')
+    setUserEmail('')
+    setSummary(null)
+    setEmails([])
+    setHasMoreEmails(false)
+  }
+
+  const loadDashboard = useCallback(async () => {
+    if (!token) return
     setLoading(true)
     try {
-      const params = userEmail ? `?userEmail=${encodeURIComponent(userEmail)}` : ''
       const [summaryRes, emailsRes] = await Promise.all([
-        fetch(`/api/summary${params}`),
-        fetch(`/api/emails${params}${params ? '&' : '?'}limit=50`),
+        apiFetch('/api/summary'),
+        apiFetch(`/api/emails?limit=${EMAIL_PAGE_SIZE}&page=0`),
       ])
       setSummary(await summaryRes.json())
       const emailPayload = await emailsRes.json()
       setEmails(emailPayload.emails ?? [])
-    } catch {
-      setMessage('Could not reach the Smart Mail API.')
+      setNextEmailPage((emailPayload.page ?? 0) + 1)
+      setHasMoreEmails(emailPayload.hasNext ?? false)
+      setActiveSearch('')
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Could not reach the Smart Mail API.')
     } finally {
       setLoading(false)
     }
-  }
+  }, [apiFetch, token])
 
   async function generateAiSummary() {
     setLoading(true)
     try {
-      const params = userEmail ? `?userEmail=${encodeURIComponent(userEmail)}` : ''
-      const response = await fetch(`/api/summary/ai${params}`)
+      const response = await apiFetch('/api/summary/ai')
       const payload = await response.json()
       setAiSummary(payload.summary)
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Summary generation failed.')
     } finally {
       setLoading(false)
     }
@@ -60,51 +135,122 @@ function App() {
 
   async function triggerDigest() {
     setLoading(true)
-    const response = await fetch('/api/digest/trigger', { method: 'POST' })
-    const payload = await response.json()
-    setMessage(payload.message ?? 'Digest started')
-    setLoading(false)
+    try {
+      const response = await apiFetch('/api/digest/trigger', { method: 'POST' })
+      const payload = await response.json()
+      setMessage(payload.message ?? 'Digest started')
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Digest trigger failed.')
+    } finally {
+      setLoading(false)
+    }
   }
 
   async function connectGmail() {
-    if (!userEmail.trim()) {
-      setMessage('Enter the mailbox email before connecting Gmail.')
-      return
+    try {
+      const response = await apiFetch('/api/oauth/google/authorize')
+      const payload = await response.json()
+      window.location.href = payload.authorizationUrl
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Gmail authorization failed.')
     }
-    const response = await fetch(
-      `/api/oauth/google/authorize?userEmail=${encodeURIComponent(userEmail.trim())}`)
-    const payload = await response.json()
-    window.location.href = payload.authorizationUrl
   }
 
   async function fetchGmail() {
-    if (!userEmail.trim()) {
-      setMessage('Enter the mailbox email before fetching Gmail.')
-      return
-    }
     setLoading(true)
-    const response = await fetch(
-      `/api/oauth/google/fetch?userEmail=${encodeURIComponent(userEmail.trim())}`)
-    const payload = await response.json()
-    setMessage(`Gmail fetch saved ${payload.saved ?? 0} new emails`)
-    await loadDashboard()
+    try {
+      const response = await apiFetch('/api/oauth/google/fetch', { method: 'POST' })
+      const payload = await response.json()
+      setMessage(`Gmail fetch saved ${payload.saved ?? 0} new emails`)
+      await loadDashboard()
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Gmail fetch failed.')
+    } finally {
+      setLoading(false)
+    }
   }
 
   async function runSearch() {
     if (!search.trim()) {
+      setActiveSearch('')
       await loadDashboard()
       return
     }
     setLoading(true)
-    const response = await fetch(`/api/emails/search?q=${encodeURIComponent(search)}&limit=50`)
-    const payload = await response.json()
-    setEmails(payload.search_results ?? [])
-    setLoading(false)
+    try {
+      const query = search.trim()
+      const response = await apiFetch(
+        `/api/emails/search?q=${encodeURIComponent(query)}&limit=${EMAIL_PAGE_SIZE}&page=0`,
+      )
+      const payload = await response.json()
+      setEmails(payload.search_results ?? [])
+      setNextEmailPage((payload.page ?? 0) + 1)
+      setHasMoreEmails(payload.hasNext ?? false)
+      setActiveSearch(query)
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Search failed.')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  async function loadMoreEmails() {
+    setLoading(true)
+    try {
+      const endpoint = activeSearch
+        ? `/api/emails/search?q=${encodeURIComponent(activeSearch)}&limit=${EMAIL_PAGE_SIZE}&page=${nextEmailPage}`
+        : `/api/emails?limit=${EMAIL_PAGE_SIZE}&page=${nextEmailPage}`
+      const response = await apiFetch(endpoint)
+      const payload = await response.json()
+      const pageEmails = activeSearch ? payload.search_results : payload.emails
+      setEmails((currentEmails) => [...currentEmails, ...(pageEmails ?? [])])
+      setNextEmailPage((payload.page ?? nextEmailPage) + 1)
+      setHasMoreEmails(payload.hasNext ?? false)
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Could not load more emails.')
+    } finally {
+      setLoading(false)
+    }
   }
 
   useEffect(() => {
-    loadDashboard()
-  }, [])
+    if (!token) return
+    const timer = window.setTimeout(() => { void loadDashboard() }, 0)
+    return () => window.clearTimeout(timer)
+  }, [loadDashboard, token])
+
+  if (!token) {
+    return (
+      <main className="auth-page">
+        <form className="auth-card" onSubmit={authenticate}>
+          <div className="brand"><span>SM</span> SmartMail</div>
+          <p className="eyebrow">Secure workspace</p>
+          <h1>{authMode === 'login' ? 'Welcome back' : 'Create your account'}</h1>
+          <label>Email address<input type="email" autoComplete="email" required value={userEmail}
+            onChange={(event) => setUserEmail(event.target.value)} /></label>
+          <label>Password<input type="password" autoComplete={authMode === 'login' ? 'current-password' : 'new-password'}
+            minLength={12} required value={password}
+            onChange={(event) => setPassword(event.target.value)} /></label>
+          {authMode === 'register' && <>
+            <label>Invitation key<input type="password" required value={registrationKey}
+              onChange={(event) => setRegistrationKey(event.target.value)} /></label>
+            <label>IMAP password <span className="optional">(optional)</span><input type="password"
+              value={imapPassword} onChange={(event) => setImapPassword(event.target.value)} /></label>
+          </>}
+          {authError && <p className="auth-error">{authError}</p>}
+          <button className="primary" type="submit">
+            {authMode === 'login' ? 'Sign in' : 'Register'}
+          </button>
+          <button className="auth-toggle" type="button" onClick={() => {
+            setAuthError('')
+            setAuthMode(authMode === 'login' ? 'register' : 'login')
+          }}>
+            {authMode === 'login' ? 'Have an invitation? Create an account' : 'Already registered? Sign in'}
+          </button>
+        </form>
+      </main>
+    )
+  }
 
   return (
     <main className="app-shell">
@@ -127,21 +273,16 @@ function App() {
             <p className="eyebrow">Workspace</p>
             <h1>Email intelligence</h1>
           </div>
-          <button className="primary" onClick={triggerDigest} disabled={loading}>
-            Run digest
-          </button>
+          <div className="account-actions">
+            <span>{userEmail}</span>
+            <button onClick={signOut}>Sign out</button>
+            <button className="primary" onClick={triggerDigest} disabled={loading}>Run digest</button>
+          </div>
         </header>
 
         {message && <div className="notice">{message}</div>}
 
         <section className="filter-row" id="integrations">
-          <input
-            aria-label="Mailbox email"
-            value={userEmail}
-            onChange={(event) => setUserEmail(event.target.value)}
-            placeholder="you@company.com"
-          />
-          <button onClick={loadDashboard} disabled={loading}>Apply</button>
           <button onClick={connectGmail} disabled={loading}>Connect Gmail</button>
           <button onClick={fetchGmail} disabled={loading}>Fetch Gmail</button>
         </section>
@@ -214,6 +355,11 @@ function App() {
             ))}
             {emails.length === 0 && <p className="muted">No emails found for this filter.</p>}
           </div>
+          {hasMoreEmails && (
+            <button onClick={loadMoreEmails} disabled={loading}>
+              {loading ? 'Loading...' : 'Load more'}
+            </button>
+          )}
         </section>
       </section>
     </main>

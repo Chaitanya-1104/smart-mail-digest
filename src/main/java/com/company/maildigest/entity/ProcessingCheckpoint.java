@@ -4,8 +4,8 @@ import jakarta.persistence.*;
 import java.time.LocalDateTime;
 
 /**
- * Tracks the last successful processing time per user.
- * Used for incremental fetching — only fetch emails newer than lastProcessedAt.
+ * Tracks the completion time of the last fully successful mailbox scan.
+ * Fetches overlap this timestamp to safely retry late-arriving messages.
  */
 @Entity
 @Table(name = "processing_checkpoints", uniqueConstraints = {
@@ -17,12 +17,12 @@ public class ProcessingCheckpoint {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
-    @Column(name = "user_email", nullable = false, unique = true, length = 255)
+    @Column(name = "user_email", nullable = false, length = 255)
     private String userEmail;
 
     /**
-     * The cutoff date. Only emails received AFTER this time are fetched.
-     * Updated after every successful run.
+     * The completion time of the last successful scan. The fetch service
+     * subtracts its overlap window when calculating the next mailbox query.
      */
     @Column(name = "last_processed_at", nullable = false)
     private LocalDateTime lastProcessedAt;

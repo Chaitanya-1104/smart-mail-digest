@@ -54,6 +54,17 @@ public class ScheduledEmailService {
         runForAllUsers();
     }
 
+    public void triggerForUser(String email) {
+        String encryptionKey = System.getProperty("ENCRYPTION_KEY");
+        if (encryptionKey == null || encryptionKey.isBlank()) {
+            throw new IllegalStateException("ENCRYPTION_KEY is required to trigger a digest");
+        }
+        User user = userRepository.findByEmailIgnoreCase(email)
+                .filter(account -> Boolean.TRUE.equals(account.getIsActive()))
+                .orElseThrow(() -> new IllegalArgumentException("Active user account not found"));
+        processSingleUser(user, encryptionKey);
+    }
+
     private void runForAllUsers() {
         String encryptionKey = System.getProperty("ENCRYPTION_KEY");
         if (encryptionKey == null || encryptionKey.isBlank()) {
@@ -92,14 +103,16 @@ public class ScheduledEmailService {
         log.info("[USER] {} — starting pipeline", email);
 
         // 1. Fetch and save emails
-        String password;
-        try {
-            password = EncryptionUtil.decrypt(user.getImapPasswordEncrypted(), encryptionKey);
-        } catch (Exception e) {
-            log.error("[USER] {} — failed to decrypt password: {}", email, e.getMessage());
-            return;
+        int saved = 0;
+        String encryptedPassword = user.getImapPasswordEncrypted();
+        if (encryptedPassword != null && !encryptedPassword.isBlank()) {
+            try {
+                String password = EncryptionUtil.decrypt(encryptedPassword, encryptionKey);
+                saved = emailFetchService.fetchAndSaveForUser(email, password);
+            } catch (Exception e) {
+                log.error("[USER] {} — failed to fetch mailbox: {}", email, e.getMessage());
+            }
         }
-        int saved = emailFetchService.fetchAndSaveForUser(email, password);
         log.info("[USER] {} — emails processed: {}", email, saved);
 
         // 2. Build digest data

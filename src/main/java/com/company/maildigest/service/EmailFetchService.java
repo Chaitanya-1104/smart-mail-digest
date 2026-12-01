@@ -24,6 +24,7 @@ public class EmailFetchService {
 
     private static final String DIRECTION_INBOUND = "INBOUND";
     private static final String DIRECTION_OUTBOUND = "OUTBOUND";
+    private static final long CHECKPOINT_OVERLAP_HOURS = 24;
 
     // Sent folder names to try (Zimbra may use any of these)
     private static final String[] SENT_FOLDER_NAMES = {
@@ -38,6 +39,7 @@ public class EmailFetchService {
     private final UserRepository userRepository;
     private final EmailMessageRepository emailRepository;
     private final ProcessingCheckpointRepository checkpointRepository;
+    private final EmailFailureTrackingService failureTrackingService;
 
     private record EmailRecord(
             String sender,
@@ -49,6 +51,17 @@ public class EmailFetchService {
             Date receivedDate
     ) {}
 
+    record BatchResult(int saved, int retryableFailures, int deadLettered) {
+    }
+
+    private record ProcessingOutcome(int saved, int retryableFailures, int deadLettered) {
+    }
+
+    @FunctionalInterface
+    private interface MessageOperation {
+        int process(String messageId) throws Exception;
+    }
+
     public EmailFetchService(
             EmailClassificationService classificationService,
             DeploymentAggregationService aggregationService,
@@ -57,7 +70,8 @@ public class EmailFetchService {
             EmailConversationService conversationService,
             UserRepository userRepository,
             EmailMessageRepository emailRepository,
-            ProcessingCheckpointRepository checkpointRepository) {
+            ProcessingCheckpointRepository checkpointRepository,
+            EmailFailureTrackingService failureTrackingService) {
 
         this.classificationService = classificationService;
         this.aggregationService = aggregationService;
@@ -67,6 +81,7 @@ public class EmailFetchService {
         this.userRepository = userRepository;
         this.emailRepository = emailRepository;
         this.checkpointRepository = checkpointRepository;
+        this.failureTrackingService = failureTrackingService;
     }
 
     /**
@@ -90,6 +105,8 @@ public class EmailFetchService {
     public int fetchAndSaveForUser(String userEmail, String password) {
         try {
             int totalSaved = 0;
+            int failedMessages = 0;
+            int deadLettered = 0;
 
             Properties properties = createImapProperties();
             Session session = Session.getInstance(properties);
@@ -113,7 +130,11 @@ public class EmailFetchService {
                 List<Message> inboxMessages = fetchMessagesFromFolder(inboxFolder, cutoffDate);
                 System.out.println("[DEBUG] " + userEmail + " — INBOX after date filter: " +
                         inboxMessages.size());
-                totalSaved += processMessagesForUser(inboxMessages, userEmail, DIRECTION_INBOUND);
+                BatchResult inboxResult =
+                        processMessagesForUser(inboxMessages, userEmail, DIRECTION_INBOUND);
+                totalSaved += inboxResult.saved();
+                failedMessages += inboxResult.retryableFailures();
+                deadLettered += inboxResult.deadLettered();
                 inboxFolder.close(false);
 
                 // --- SENT ---
@@ -123,12 +144,14 @@ public class EmailFetchService {
                     List<Message> sentMessages = fetchMessagesFromFolder(sentFolder, cutoffDate);
                     System.out.println("[DEBUG] " + userEmail + " — SENT: " +
                             sentMessages.size());
-                    totalSaved += processSentMessagesForUser(sentMessages, userEmail);
+                    BatchResult sentResult = processSentMessagesForUser(sentMessages, userEmail);
+                    totalSaved += sentResult.saved();
+                    failedMessages += sentResult.retryableFailures();
+                    deadLettered += sentResult.deadLettered();
                     sentFolder.close(false);
                 }
 
-                // --- Update checkpoint ---
-                updateCheckpoint(userEmail, cutoff, totalSaved);
+                completeFetch(userEmail, new BatchResult(totalSaved, failedMessages, deadLettered));
 
             } finally {
                 if (store.isConnected()) {
@@ -140,7 +163,7 @@ public class EmailFetchService {
 
         } catch (Exception e) {
             System.err.println("[ERROR] Failed to fetch for " + userEmail + ": " + e.getMessage());
-            return 0;
+            throw new IllegalStateException("Mailbox fetch failed for " + userEmail, e);
         }
     }
 
@@ -148,51 +171,103 @@ public class EmailFetchService {
      * Processes inbox messages for a user (no console output, just saves to DB).
      * Returns count of emails saved.
      */
-    private int processMessagesForUser(List<Message> messages, String userEmail, String direction) {
+    BatchResult processMessagesForUser(List<Message> messages, String userEmail, String direction) {
         int saved = 0;
+        int retryableFailures = 0;
+        int deadLettered = 0;
         for (Message message : messages) {
             try {
-                saved += saveSingleEmail(message, userEmail, direction);
+                ProcessingOutcome result = processTracked(
+                        message, userEmail, direction,
+                        messageId -> saveSingleEmail(message, userEmail, direction, messageId));
+                saved += result.saved();
+                retryableFailures += result.retryableFailures();
+                deadLettered += result.deadLettered();
             } catch (Exception e) {
-                System.err.println("[WARN] Skipping email: " + e.getMessage());
+                System.err.println("[ERROR] Unable to track email processing result: " +
+                        e.getClass().getSimpleName());
+                retryableFailures++;
             }
         }
-        return saved;
+        return new BatchResult(saved, retryableFailures, deadLettered);
     }
 
     /**
      * Processes sent messages for a user (no console output, just saves to DB).
      * Returns count of emails saved.
      */
-    private int processSentMessagesForUser(List<Message> messages, String userEmail) {
+    BatchResult processSentMessagesForUser(List<Message> messages, String userEmail) {
         int saved = 0;
+        int retryableFailures = 0;
+        int deadLettered = 0;
         for (Message message : messages) {
             try {
-                saved += saveSingleEmail(message, userEmail, DIRECTION_OUTBOUND);
+                ProcessingOutcome result = processTracked(
+                        message, userEmail, DIRECTION_OUTBOUND,
+                        messageId -> saveSingleEmail(
+                                message, userEmail, DIRECTION_OUTBOUND, messageId));
+                saved += result.saved();
+                retryableFailures += result.retryableFailures();
+                deadLettered += result.deadLettered();
             } catch (Exception e) {
-                System.err.println("[WARN] Skipping sent email: " + e.getMessage());
+                System.err.println("[ERROR] Unable to track sent email processing result: " +
+                        e.getClass().getSimpleName());
+                retryableFailures++;
             }
         }
-        return saved;
+        return new BatchResult(saved, retryableFailures, deadLettered);
+    }
+
+    private ProcessingOutcome processTracked(
+            Message message,
+            String userEmail,
+            String direction,
+            MessageOperation operation) throws Exception {
+        String messageId = extractMessageId(message);
+        if (emailRepository.existsByMessageIdAndUserEmail(messageId, userEmail)) {
+            failureTrackingService.resolve(userEmail, messageId);
+            return new ProcessingOutcome(0, 0, 0);
+        }
+        if (failureTrackingService.isDeadLettered(userEmail, messageId)) {
+            return new ProcessingOutcome(0, 0, 1);
+        }
+
+        Date messageDate = getMessageDate(message);
+        LocalDateTime receivedDate = messageDate == null
+                ? null
+                : ZonedDateTime.ofInstant(
+                        messageDate.toInstant(), ZoneId.systemDefault()).toLocalDateTime();
+        try {
+            int saved = operation.process(messageId);
+            failureTrackingService.resolve(userEmail, messageId);
+            return new ProcessingOutcome(saved, 0, 0);
+        } catch (Exception e) {
+            String status = failureTrackingService.recordFailure(
+                    userEmail, messageId, direction, receivedDate, e);
+            if (EmailFailureTrackingService.DEAD_LETTER.equals(status)) {
+                System.err.println("[DEAD LETTER] Message " + messageId +
+                        " reached its retry limit for " + userEmail);
+                return new ProcessingOutcome(0, 0, 1);
+            }
+            System.err.println("[WARN] Message " + messageId + " will be retried: " + e.getClass().getSimpleName());
+            return new ProcessingOutcome(0, 1, 0);
+        }
     }
 
     /**
      * Saves a single email to DB if not already present.
      * Returns 1 if saved, 0 if skipped.
      */
-    private int saveSingleEmail(Message message, String userEmail, String direction)
-            throws Exception {
-
-        String messageId = extractMessageId(message);
-
-        if (emailRepository.existsByMessageIdAndUserEmail(messageId, userEmail)) {
-            return 0;
-        }
+    private int saveSingleEmail(
+            Message message, String userEmail, String direction, String messageId) throws Exception {
 
         String subject = message.getSubject() != null ? message.getSubject() : "(no subject)";
         String sender = getSender(message);
         String content = contentExtractor.extractContent(message);
-        Date receivedDate = getDateSafe(message);
+        Date receivedDate = getMessageDate(message);
+        if (receivedDate == null) {
+            receivedDate = message.getSentDate();
+        }
 
         String category = "GENERAL";
         String importance = "LOW";
@@ -290,6 +365,8 @@ public class EmailFetchService {
         Store store = session.getStore("imaps");
 
         int totalSaved = 0;
+        int failedMessages = 0;
+        int deadLettered = 0;
 
         try {
             System.out.println("Connecting to Zimbra...");
@@ -312,15 +389,20 @@ public class EmailFetchService {
 
             for (Message message : inboxMessages) {
                 try {
-                    int saved = processSingleEmail(
+                    ProcessingOutcome result = processTracked(
                             message, userEmail, DIRECTION_INBOUND,
-                            deploymentNotifications,
-                            highPriorityEmails, mediumPriorityEmails, lowPriorityEmails,
-                            regularMessages
-                    );
-                    totalSaved += saved;
+                            messageId -> processSingleEmail(
+                                    message, messageId, userEmail, DIRECTION_INBOUND,
+                                    deploymentNotifications,
+                                    highPriorityEmails, mediumPriorityEmails, lowPriorityEmails,
+                                    regularMessages));
+                    totalSaved += result.saved();
+                    failedMessages += result.retryableFailures();
+                    deadLettered += result.deadLettered();
                 } catch (Exception e) {
-                    System.err.println("[WARN] Skipping email due to error: " + e.getMessage());
+                    System.err.println("[ERROR] Unable to track email processing result: " +
+                            e.getClass().getSimpleName());
+                    failedMessages++;
                 }
             }
 
@@ -335,13 +417,18 @@ public class EmailFetchService {
                 System.out.println("\n--- SENT: " + sentMessages.size() + " new emails ---\n");
                 for (Message message : sentMessages) {
                     try {
-                        int saved = processSentEmail(
-                                message, userEmail,
-                                highPriorityEmails, mediumPriorityEmails, lowPriorityEmails
-                        );
-                        totalSaved += saved;
+                        ProcessingOutcome result = processTracked(
+                                message, userEmail, DIRECTION_OUTBOUND,
+                                messageId -> processSentEmail(
+                                        message, messageId, userEmail,
+                                        highPriorityEmails, mediumPriorityEmails, lowPriorityEmails));
+                        totalSaved += result.saved();
+                        failedMessages += result.retryableFailures();
+                        deadLettered += result.deadLettered();
                     } catch (Exception e) {
-                        System.err.println("[WARN] Skipping sent email due to error: " + e.getMessage());
+                        System.err.println("[ERROR] Unable to track sent email processing result: " +
+                                e.getClass().getSimpleName());
+                        failedMessages++;
                     }
                 }
 
@@ -372,9 +459,8 @@ public class EmailFetchService {
                 }
             }
 
-            // --- Update checkpoint after successful run ---
-            updateCheckpoint(userEmail, cutoff, totalSaved);
-
+            completeFetch(userEmail,
+                    new BatchResult(totalSaved, failedMessages, deadLettered));
 
         } finally {
             if (store.isConnected()) {
@@ -383,7 +469,7 @@ public class EmailFetchService {
         }
     }
     private int processSingleEmail(
-            Message message, String userEmail, String direction,
+            Message message, String messageId, String userEmail, String direction,
             List<DeploymentAggregationService.DeploymentNotification> deploymentNotifications,
             List<EmailRecord> highPriorityEmails,
             List<EmailRecord> mediumPriorityEmails,
@@ -393,14 +479,18 @@ public class EmailFetchService {
 
         String sender = getSender(message);
         String subject = message.getSubject();
-        Date receivedDate = message.getReceivedDate();
+        Date receivedDate = getMessageDate(message);
         String emailContent = contentExtractor.extractContent(message);
-        String messageId = extractMessageId(message);
 
         EmailClassificationService.EmailCategory category =
                 classificationService.classify(sender, subject);
 
         if (category == EmailClassificationService.EmailCategory.NEXUS_DEPLOYMENT) {
+            int saved = saveEmailToDb(messageId, subject, sender, receivedDate, emailContent,
+                    "NEXUS_DEPLOYMENT", "N/A", null, userEmail, direction);
+            if (saved == 0) {
+                return 0;
+            }
             EmailClassificationService.NexusDeployment deployment =
                     classificationService.extractDeployment(subject);
             if (deployment != null) {
@@ -411,9 +501,7 @@ public class EmailFetchService {
                                 receivedDate
                         ));
             }
-            saveEmailToDb(messageId, subject, sender, receivedDate, emailContent,
-                    "NEXUS_DEPLOYMENT", "N/A", null, userEmail, direction);
-            return 1;
+            return saved;
         }
 
         ImportantEmailDetectionService.EmailAnalysis analysis =
@@ -425,22 +513,24 @@ public class EmailFetchService {
                 emailContent, receivedDate
         );
 
-        regularMessages.add(message);
-
-        saveEmailToDb(messageId, subject, sender, receivedDate, emailContent,
+        int saved = saveEmailToDb(messageId, subject, sender, receivedDate, emailContent,
                 analysis.category(), analysis.importance().name(),
                 null, userEmail, direction);
+        if (saved == 0) {
+            return 0;
+        }
 
+        regularMessages.add(message);
         switch (analysis.importance()) {
             case HIGH -> highPriorityEmails.add(record);
             case MEDIUM -> mediumPriorityEmails.add(record);
             default -> lowPriorityEmails.add(record);
         }
-        return 1;
+        return saved;
     }
 
     private int processSentEmail(
-            Message message, String userEmail,
+            Message message, String messageId, String userEmail,
             List<EmailRecord> highPriorityEmails,
             List<EmailRecord> mediumPriorityEmails,
             List<EmailRecord> lowPriorityEmails
@@ -448,12 +538,14 @@ public class EmailFetchService {
 
         String sender = getSender(message);
         String subject = message.getSubject();
-        Date receivedDate = message.getReceivedDate();
+        Date receivedDate = getMessageDate(message);
         String emailContent = contentExtractor.extractContent(message);
-        String messageId = extractMessageId(message);
 
-        saveEmailToDb(messageId, subject, sender, receivedDate, emailContent,
+        int saved = saveEmailToDb(messageId, subject, sender, receivedDate, emailContent,
                 "SENT_EMAIL", "LOW", null, userEmail, DIRECTION_OUTBOUND);
+        if (saved == 0) {
+            return 0;
+        }
 
         System.out.println("[SENT] To: " + getRecipients(message) +
                 " | Subject: " + subject);
@@ -464,7 +556,7 @@ public class EmailFetchService {
                 emailContent, receivedDate
         );
         lowPriorityEmails.add(record);
-        return 1;
+        return saved;
     }
 
     private int saveEmailToDb(
@@ -556,17 +648,43 @@ public class EmailFetchService {
         return null;
     }
 
-    private String extractMessageId(Message message) throws jakarta.mail.MessagingException {
-        String[] headers = message.getHeader("Message-ID");
-        if (headers != null && headers.length > 0) {
-            return headers[0].trim();
+    private String extractMessageId(Message message) {
+        try {
+            String[] headers = message.getHeader("Message-ID");
+            if (headers != null && headers.length > 0 && !headers[0].isBlank()) {
+                return headers[0].trim();
+            }
+        } catch (jakarta.mail.MessagingException ignored) {
+            System.err.println("[WARN] Unable to read Message-ID header; using a fallback identifier.");
         }
-        // Fallback: try generating unique ID from subject + date + sender
-        String subject = message.getSubject() != null ? message.getSubject() : "";
-        String date = message.getSentDate() != null ? message.getSentDate().toString() : "";
-        String sender = getSender(message);
+
+        String subject = "";
+        String date = "";
+        String sender = "";
+        String folder = "";
+        try {
+            String messageSubject = message.getSubject();
+            subject = messageSubject == null ? "" : messageSubject;
+        } catch (jakarta.mail.MessagingException ignored) {
+            System.err.println("[WARN] Unable to read subject while creating fallback message ID.");
+        }
+        Date messageDate = getMessageDate(message);
+        if (messageDate != null) {
+            date = messageDate.toString();
+        }
+        try {
+            sender = getSender(message);
+        } catch (jakarta.mail.MessagingException ignored) {
+            System.err.println("[WARN] Unable to read sender while creating fallback message ID.");
+        }
+        Folder messageFolder = message.getFolder();
+        if (messageFolder != null) {
+            folder = messageFolder.getFullName();
+        }
+        String fallback = folder + ":" + message.getMessageNumber() + ":" +
+                subject + ":" + date + ":" + sender;
         return "NO-HEADER-" + java.util.UUID.nameUUIDFromBytes(
-                (subject + date + sender).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                fallback.getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
     private String getSender(Message message) throws jakarta.mail.MessagingException {
@@ -592,18 +710,30 @@ public class EmailFetchService {
         catch (jakarta.mail.MessagingException e) { return null; }
     }
 
+    private Date getMessageDate(Message message) {
+        Date receivedDate = getDateSafe(message);
+        if (receivedDate != null) {
+            return receivedDate;
+        }
+        try {
+            return message.getSentDate();
+        } catch (jakarta.mail.MessagingException e) {
+            return null;
+        }
+    }
+
     /**
-     * Determine the fetch cutoff for this user.
-     * - First run: 24 hours ago.
-     * - Subsequent runs: the lastProcessedAt timestamp from the checkpoint.
+     * Re-read a 24-hour overlap before the last successful scan. Message ID
+     * idempotency makes the overlap safe and protects against late arrivals.
      */
-    private LocalDateTime getFetchCutoff(String userEmail) {
+    LocalDateTime getFetchCutoff(String userEmail) {
         return checkpointRepository.findByUserEmail(userEmail)
                 .map(checkpoint -> {
                     System.out.println("[CHECKPOINT] Previous run: " + checkpoint.getLastRunAt() +
                             " | Processed up to: " + checkpoint.getLastProcessedAt() +
                             " | Emails: " + checkpoint.getEmailsProcessed());
-                    return checkpoint.getLastProcessedAt();
+                    return checkpoint.getLastProcessedAt()
+                            .minusHours(CHECKPOINT_OVERLAP_HOURS);
                 })
                 .orElseGet(() -> {
                     LocalDateTime cutoff = LocalDateTime.now().minusHours(24);
@@ -613,10 +743,24 @@ public class EmailFetchService {
     }
 
     /**
-     * After a successful run, update the checkpoint so the next run
-     * only fetches emails newer than the current cutoff.
+     * A partial message failure leaves the prior checkpoint unchanged so the
+     * next run retries the entire overlap window.
      */
-    private void updateCheckpoint(String userEmail, LocalDateTime processedUpTo, int emailsNew) {
+    void completeFetch(String userEmail, BatchResult result) {
+        if (result.retryableFailures() > 0) {
+            System.err.println("[CHECKPOINT] Not advanced for " + userEmail +
+                    " — " + result.retryableFailures() +
+                    " message(s) will be retried.");
+            return;
+        }
+        if (result.deadLettered() > 0) {
+            System.err.println("[CHECKPOINT] Advancing with " + result.deadLettered() +
+                    " message(s) in dead-letter state.");
+        }
+        updateCheckpoint(userEmail, result.saved());
+    }
+
+    private void updateCheckpoint(String userEmail, int emailsNew) {
         com.company.maildigest.entity.ProcessingCheckpoint checkpoint =
                 checkpointRepository.findByUserEmail(userEmail)
                         .orElseGet(() -> {
@@ -626,14 +770,15 @@ public class EmailFetchService {
                             return cp;
                         });
 
-        checkpoint.setLastProcessedAt(LocalDateTime.now());
-        checkpoint.setLastRunAt(LocalDateTime.now());
+        LocalDateTime completedAt = LocalDateTime.now();
+        checkpoint.setLastProcessedAt(completedAt);
+        checkpoint.setLastRunAt(completedAt);
         checkpoint.setEmailsProcessed(emailsNew);
 
         checkpointRepository.save(checkpoint);
 
         System.out.println("\n[CHECKPOINT] Updated: " + userEmail +
-                " | processedUpTo=" + processedUpTo +
+                " | lastProcessedAt=" + completedAt +
                 " | newEmails=" + emailsNew);
     }
 

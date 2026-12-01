@@ -4,6 +4,7 @@ import com.company.maildigest.entity.EmailMessage;
 import com.company.maildigest.service.EmailClassificationService;
 import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 
 import java.time.LocalDateTime;
@@ -27,16 +28,11 @@ public class DeploymentRestController {
     @GetMapping("/latest")
     public ResponseEntity<Map<String, Object>> getLatest(
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime dateStart,
-            @RequestParam(required = false) String userEmail) {
-
+            @AuthenticationPrincipal String userEmail) {
         LocalDateTime start = dateStart != null ? dateStart : LocalDateTime.now().minusDays(7);
-        List<EmailMessage> emails;
-
-        if (userEmail != null && !userEmail.isBlank()) {
-            emails = emailRepository.findByCategoryAndUserEmail("NEXUS_DEPLOYMENT", userEmail);
-        } else {
-            emails = emailRepository.findByCategory("NEXUS_DEPLOYMENT");
-        }
+        List<EmailMessage> emails = emailRepository
+                .findByUserEmailAndCategoryAndReceivedDateBetween(
+                        userEmail, "NEXUS_DEPLOYMENT", start, LocalDateTime.now());
 
         emails = emails.stream()
                 .filter(e -> e.getReceivedDate() != null && !e.getReceivedDate().isBefore(start))
@@ -78,22 +74,19 @@ public class DeploymentRestController {
             @RequestParam(required = false) String service,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime dateStart,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime dateEnd,
-            @RequestParam(required = false) String userEmail,
-            @RequestParam(defaultValue = "100") int limit) {
+            @RequestParam(defaultValue = "100") int limit,
+            @AuthenticationPrincipal String userEmail) {
 
         LocalDateTime start = dateStart != null ? dateStart : LocalDateTime.now().minusDays(7);
         LocalDateTime end = dateEnd != null ? dateEnd : LocalDateTime.now();
 
-        List<EmailMessage> emails;
-        if (userEmail != null && !userEmail.isBlank()) {
-            emails = emailRepository.findByUserEmailAndCategory(userEmail, "NEXUS_DEPLOYMENT");
-        } else {
-            emails = emailRepository.findByCategoryAndReceivedDateBetween("NEXUS_DEPLOYMENT", start, end);
-        }
+        List<EmailMessage> emails = emailRepository
+                .findByUserEmailAndCategoryAndReceivedDateBetween(
+                        userEmail, "NEXUS_DEPLOYMENT", start, end);
 
         emails = emails.stream()
                 .sorted(Comparator.comparing(EmailMessage::getReceivedDate).reversed())
-                .limit(limit)
+                .limit(Math.max(1, Math.min(limit, 200)))
                 .collect(Collectors.toList());
 
         List<Map<String, Object>> result = new ArrayList<>();

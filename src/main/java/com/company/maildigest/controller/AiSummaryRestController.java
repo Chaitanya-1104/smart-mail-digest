@@ -5,6 +5,7 @@ import com.company.maildigest.repository.EmailMessageRepository;
 import com.company.maildigest.service.EmailSummaryService;
 import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -30,17 +31,16 @@ public class AiSummaryRestController {
 
     @GetMapping("/ai")
     public ResponseEntity<Map<String, Object>> summarize(
-            @RequestParam(required = false) String userEmail,
             @RequestParam(required = false)
             @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime dateStart,
             @RequestParam(required = false)
-            @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime dateEnd) {
+            @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime dateEnd,
+            @AuthenticationPrincipal String userEmail) {
 
         LocalDateTime start = dateStart == null ? LocalDateTime.now().minusDays(1) : dateStart;
         LocalDateTime end = dateEnd == null ? LocalDateTime.now() : dateEnd;
-        List<EmailMessage> emails = userEmail == null || userEmail.isBlank()
-                ? emailRepository.findByReceivedDateBetween(start, end)
-                : emailRepository.findByUserEmailAndReceivedDateBetween(userEmail, start, end);
+        List<EmailMessage> emails =
+                emailRepository.findByUserEmailAndReceivedDateBetween(userEmail, start, end);
 
         return ResponseEntity.ok(Map.of(
                 "summary", emailSummaryService.summarize(emails),

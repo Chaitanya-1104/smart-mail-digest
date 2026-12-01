@@ -1,6 +1,6 @@
 #!/bin/bash
 # Add a new user to SmartMail Digest.
-# Usage: ./scripts/add_user.sh "email@domain.com" "imap-password"
+# Usage: ./scripts/add_user.sh "email@domain.com" "imap-password" "account-password"
 #        ./scripts/add_user.sh  (interactive mode)
 
 set -e
@@ -13,8 +13,12 @@ fi
 
 source "$SCRIPT_DIR/.env"
 
-# Interactive mode if no arguments
-if [ -z "$1" ] || [ -z "$2" ]; then
+if [ -z "$AUTH_REGISTRATION_KEY" ]; then
+    echo "ERROR: AUTH_REGISTRATION_KEY must be configured in .env"; exit 1
+fi
+
+# Interactive mode if arguments are missing
+if [ -z "$1" ] || [ -z "$2" ] || [ -z "$3" ]; then
     echo "=== SmartMail Digest — Add User ==="
     echo ""
     read -p "Email address: " EMAIL
@@ -26,31 +30,31 @@ if [ -z "$1" ] || [ -z "$2" ]; then
     if [ -z "$PASSWORD" ]; then
         echo "ERROR: Password cannot be empty"; exit 1
     fi
+    read -s -p "Application login password (12+ characters): " ACCOUNT_PASSWORD
+    echo ""
+    if [ ${#ACCOUNT_PASSWORD} -lt 12 ]; then
+        echo "ERROR: Login password must be at least 12 characters"; exit 1
+    fi
 else
     EMAIL="$1"
     PASSWORD="$2"
+    ACCOUNT_PASSWORD="$3"
 fi
 
-echo "Encrypting password..."
-# Escape special JSON characters in password
-ESCAPED_PW=$(printf '%s' "$PASSWORD" | python3 -c 'import sys,json; print(json.dumps(sys.stdin.read()), end="")')
-# Use the running app's REST API for reliable encryption
-ENCRYPTED=$(curl -s -X POST http://localhost:8080/api/digest/encrypt \
+if [ ${#ACCOUNT_PASSWORD} -lt 12 ]; then
+    echo "ERROR: Login password must be at least 12 characters"; exit 1
+fi
+
+REQUEST_BODY=$(EMAIL="$EMAIL" IMAP_PASSWORD="$PASSWORD" ACCOUNT_PASSWORD="$ACCOUNT_PASSWORD" REGISTRATION_KEY="$AUTH_REGISTRATION_KEY" \
+python3 -c 'import json,os; print(json.dumps({"email":os.environ["EMAIL"],"imapPassword":os.environ["IMAP_PASSWORD"],"password":os.environ["ACCOUNT_PASSWORD"],"registrationKey":os.environ["REGISTRATION_KEY"]}))')
+
+RESPONSE=$(curl --fail --silent --show-error -X POST http://localhost:8080/api/auth/register \
     -H "Content-Type: application/json" \
-    -d "{\"password\":$ESCAPED_PW}" 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('encrypted',''))" 2>/dev/null)
-
-if [ -z "$ENCRYPTED" ]; then
-    echo "ERROR: Encryption failed. Make sure the app is running (port 8080)."; exit 1
-fi
-
-echo "Adding user to database..."
-PGPASSWORD="$DB_PASSWORD" psql -h localhost -U "$DB_USERNAME" -d smart_mail_digest -c "
-INSERT INTO users (email, imap_password_encrypted, is_active, created_at)
-VALUES ('$EMAIL', '$ENCRYPTED', true, NOW())
-ON CONFLICT (email) DO UPDATE
-SET imap_password_encrypted = EXCLUDED.imap_password_encrypted, is_active = true;"
+    -d "$REQUEST_BODY") || {
+    echo "ERROR: Registration failed. Check the app, invitation key, and whether the account already exists."
+    exit 1
+}
 
 echo ""
 echo "SUCCESS: User '$EMAIL' added/updated."
-echo "Next digest (9 AM) will include them."
-echo "Manual trigger: curl -X POST http://localhost:8080/api/digest/trigger"
+echo "The account can now sign in to the dashboard. The IMAP password is encrypted by the service."

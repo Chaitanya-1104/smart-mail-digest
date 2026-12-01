@@ -2,8 +2,13 @@ package com.company.maildigest.controller;
 
 import com.company.maildigest.entity.EmailMessage;
 import com.company.maildigest.repository.EmailMessageRepository;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 
 import java.time.LocalDateTime;
@@ -25,57 +30,35 @@ public class EmailRestController {
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime dateStart,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime dateEnd,
             @RequestParam(required = false) String direction,
-            @RequestParam(required = false) String userEmail,
             @RequestParam(required = false) String category,
-            @RequestParam(defaultValue = "100") int limit) {
+            @RequestParam(defaultValue = "100") int limit,
+            @RequestParam(defaultValue = "0") int page,
+            @AuthenticationPrincipal String userEmail) {
 
-        List<EmailMessage> emails;
         LocalDateTime start = dateStart != null ? dateStart : LocalDateTime.now().minusDays(7);
         LocalDateTime end = dateEnd != null ? dateEnd : LocalDateTime.now();
 
-        if (userEmail != null && !userEmail.isBlank()) {
-            emails = emailRepository.findByUserEmailAndReceivedDateBetween(userEmail, start, end);
-        } else {
-            emails = emailRepository.findByReceivedDateBetween(start, end);
-        }
-
-        if (direction != null && !direction.isBlank()) {
-            emails = emails.stream()
-                    .filter(e -> direction.equalsIgnoreCase(e.getDirection()))
-                    .collect(Collectors.toList());
-        }
-        if (category != null && !category.isBlank()) {
-            emails = emails.stream()
-                    .filter(e -> category.equalsIgnoreCase(e.getCategory()))
-                    .collect(Collectors.toList());
-        }
-
-        emails = emails.stream()
-                .sorted(Comparator.comparing(EmailMessage::getReceivedDate).reversed())
-                .limit(limit)
-                .collect(Collectors.toList());
+        Page<EmailMessage> emails = emailRepository.findPageByUserAndFilters(
+                userEmail,
+                start,
+                end,
+                normalizeFilter(direction),
+                normalizeFilter(category),
+                pageRequest(page, limit));
 
         return ResponseEntity.ok(emailResponse(emails, "emails"));
     }
 
     @GetMapping("/important")
     public ResponseEntity<Map<String, Object>> getImportantEmails(
-            @RequestParam(required = false) String userEmail,
-            @RequestParam(defaultValue = "50") int limit) {
+            @RequestParam(defaultValue = "50") int limit,
+            @RequestParam(defaultValue = "0") int page,
+            @AuthenticationPrincipal String userEmail) {
 
         List<String> levels = Arrays.asList("HIGH", "MEDIUM");
-        List<EmailMessage> emails;
-
-        if (userEmail != null && !userEmail.isBlank()) {
-            emails = emailRepository.findByUserEmailAndImportanceIn(userEmail, levels);
-        } else {
-            emails = emailRepository.findByImportanceIn(levels);
-        }
-
-        emails = emails.stream()
-                .sorted(Comparator.comparing(EmailMessage::getReceivedDate).reversed())
-                .limit(limit)
-                .collect(Collectors.toList());
+        Page<EmailMessage> emails =
+                emailRepository.findByUserEmailAndImportanceIn(
+                        userEmail, levels, pageRequest(page, limit));
 
         return ResponseEntity.ok(emailResponse(emails, "important_emails"));
     }
@@ -83,21 +66,22 @@ public class EmailRestController {
     @GetMapping("/search")
     public ResponseEntity<Map<String, Object>> search(
             @RequestParam String q,
-            @RequestParam(defaultValue = "50") int limit) {
+            @RequestParam(defaultValue = "50") int limit,
+            @RequestParam(defaultValue = "0") int page,
+            @AuthenticationPrincipal String userEmail) {
 
-        List<EmailMessage> emails = emailRepository.searchByKeyword(q);
-        emails = emails.stream()
-                .sorted(Comparator.comparing(EmailMessage::getReceivedDate).reversed())
-                .limit(limit)
-                .collect(Collectors.toList());
+        Page<EmailMessage> emails =
+                emailRepository.searchPageByKeywordAndUserEmail(
+                        q, userEmail, pageRequest(page, limit));
 
         return ResponseEntity.ok(emailResponse(emails, "search_results"));
     }
 
     @GetMapping("/conversations")
-    public ResponseEntity<Map<String, Object>> getConversations() {
+    public ResponseEntity<Map<String, Object>> getConversations(
+            @AuthenticationPrincipal String userEmail) {
 
-        List<EmailMessage> emails = emailRepository.findAll();
+        List<EmailMessage> emails = emailRepository.findByUserEmail(userEmail);
         Map<String, List<EmailMessage>> grouped = emails.stream()
                 .filter(e -> e.getConversationId() != null && !e.getConversationId().isBlank())
                 .collect(Collectors.groupingBy(EmailMessage::getConversationId));
@@ -114,14 +98,26 @@ public class EmailRestController {
             conv.put("lastMessage", msgs.get(msgs.size() - 1).getReceivedDate());
             conversations.add(conv);
         }
+
         conversations.sort(Comparator.comparing(c -> (LocalDateTime) ((Map<String, Object>) c).get("lastMessage")).reversed());
 
         return ResponseEntity.ok(Collections.singletonMap("conversations", conversations));
     }
 
-    private Map<String, Object> emailResponse(List<EmailMessage> emails, String label) {
+    private Pageable pageRequest(int page, int limit) {
+        return PageRequest.of(
+                Math.max(0, page),
+                Math.max(1, Math.min(limit, 200)),
+                Sort.by(Sort.Order.desc("receivedDate"), Sort.Order.desc("id")));
+    }
+
+    private String normalizeFilter(String filter) {
+        return filter == null || filter.isBlank() ? null : filter.trim();
+    }
+
+    private Map<String, Object> emailResponse(Page<EmailMessage> emails, String label) {
         List<Map<String, Object>> data = new ArrayList<>();
-        for (EmailMessage e : emails) {
+        for (EmailMessage e : emails.getContent()) {
             Map<String, Object> item = new HashMap<>();
             item.put("id", e.getId());
             item.put("subject", e.getSubject());
@@ -137,7 +133,11 @@ public class EmailRestController {
         }
         Map<String, Object> response = new HashMap<>();
         response.put(label, data);
-        response.put("total", data.size());
+        response.put("total", emails.getTotalElements());
+        response.put("page", emails.getNumber());
+        response.put("pageSize", emails.getSize());
+        response.put("totalPages", emails.getTotalPages());
+        response.put("hasNext", emails.hasNext());
         return response;
     }
 }

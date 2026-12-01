@@ -5,7 +5,7 @@ import java.time.LocalDateTime;
 
 @Entity
 @Table(name = "email_messages", uniqueConstraints = {
-    @UniqueConstraint(name = "uk_email_message_id", columnNames = "message_id")
+    @UniqueConstraint(name = "uk_email_user_message", columnNames = {"user_email", "message_id"})
 })
 public class EmailMessage {
 
@@ -13,7 +13,7 @@ public class EmailMessage {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
-    @Column(name = "message_id", nullable = false, unique = true, length = 500)
+    @Column(name = "message_id", nullable = false, length = 500)
     private String messageId;
 
     private String subject;

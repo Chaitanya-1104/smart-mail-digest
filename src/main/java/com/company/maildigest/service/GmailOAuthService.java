@@ -99,13 +99,9 @@ public class GmailOAuthService {
                 "Bearer " + accessToken);
         String oauthEmail = profile.path("email").asText(requestedUser);
 
-        User user = userRepository.findByEmail(requestedUser).orElseGet(() -> {
-            User newUser = new User();
-            newUser.setEmail(requestedUser);
-            newUser.setImapPasswordEncrypted("");
-            newUser.setIsActive(true);
-            return newUser;
-        });
+        User user = userRepository.findByEmailIgnoreCase(requestedUser)
+                .filter(account -> Boolean.TRUE.equals(account.getIsActive()))
+                .orElseThrow(() -> new IllegalArgumentException("Active user account not found"));
 
         String encryptionKey = System.getProperty("ENCRYPTION_KEY");
         if (encryptionKey == null || encryptionKey.isBlank()) {

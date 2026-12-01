@@ -13,7 +13,7 @@ public class User {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
-    @Column(nullable = false, unique = true, length = 255)
+    @Column(nullable = false, length = 255)
     private String email;
 
     /**
@@ -40,6 +40,9 @@ public class User {
 
     @Column(name = "oauth_refresh_token_encrypted", length = 2000)
     private String oauthRefreshTokenEncrypted;
+
+    @Column(name = "password_hash", length = 100)
+    private String passwordHash;
 
     public User() {
     }
@@ -117,6 +120,14 @@ public class User {
 
     public void setOauthRefreshTokenEncrypted(String oauthRefreshTokenEncrypted) {
         this.oauthRefreshTokenEncrypted = oauthRefreshTokenEncrypted;
+    }
+
+    public String getPasswordHash() {
+        return passwordHash;
+    }
+
+    public void setPasswordHash(String passwordHash) {
+        this.passwordHash = passwordHash;
     }
 
     public void setCreatedAt(LocalDateTime createdAt) {

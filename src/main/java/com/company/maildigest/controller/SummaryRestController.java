@@ -4,6 +4,7 @@ import com.company.maildigest.entity.EmailMessage;
 import com.company.maildigest.repository.EmailMessageRepository;
 import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 
 import java.time.LocalDateTime;
@@ -27,12 +28,14 @@ public class SummaryRestController {
     @GetMapping
     public ResponseEntity<Map<String, Object>> getSummary(
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime dateStart,
-            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime dateEnd) {
+            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) LocalDateTime dateEnd,
+            @AuthenticationPrincipal String userEmail) {
 
         LocalDateTime start = dateStart != null ? dateStart : LocalDateTime.now().minusDays(1);
         LocalDateTime end = dateEnd != null ? dateEnd : LocalDateTime.now();
 
-        List<EmailMessage> emails = emailRepository.findByReceivedDateBetween(start, end);
+        List<EmailMessage> emails =
+                emailRepository.findByUserEmailAndReceivedDateBetween(userEmail, start, end);
 
         Map<String, Object> summary = new HashMap<>();
 

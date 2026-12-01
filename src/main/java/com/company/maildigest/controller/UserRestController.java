@@ -3,6 +3,7 @@ package com.company.maildigest.controller;
 import com.company.maildigest.entity.User;
 import com.company.maildigest.repository.UserRepository;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.HashMap;
@@ -24,8 +25,11 @@ public class UserRestController {
      * GET /api/users — list all users
      */
     @GetMapping
-    public ResponseEntity<Map<String, Object>> getUsers() {
-        List<User> users = userRepository.findAll();
+    public ResponseEntity<Map<String, Object>> getUsers(
+            @AuthenticationPrincipal String authenticatedEmail) {
+        List<User> users = userRepository.findByEmailIgnoreCase(authenticatedEmail)
+                .map(List::of)
+                .orElseGet(List::of);
 
         List<Map<String, Object>> data = users.stream().map(u -> {
             Map<String, Object> item = new HashMap<>();

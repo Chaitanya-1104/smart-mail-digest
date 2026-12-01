@@ -5,21 +5,14 @@ import jakarta.mail.Message;
 import jakarta.mail.Multipart; 
 import jakarta.mail.Part; 
 import org.jsoup.Jsoup; 
-import org.jsoup.nodes.Document; 
 import org.springframework.stereotype.Service;
 
 import java.io.InputStream; import java.nio.charset.StandardCharsets;
 
 @Service public class EmailContentExtractor {
 
-public String extractContent(Message message) {
-
-    try {
-        return extractPart(message);
-
-    } catch (Exception e) {
-        return "Unable to extract email content: " + e.getMessage();
-    }
+public String extractContent(Message message) throws Exception {
+   return extractPart(message);
 }
 
 private String extractPart(Part part) throws Exception {
